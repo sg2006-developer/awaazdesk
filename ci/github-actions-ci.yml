@@ -1,0 +1,30 @@
+# Move to .github/workflows/ci.yml to enable (needs a token with the `workflow` scope).
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t awaazdesk:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name app -p 8000:8000 -e SPEECH_PROVIDER=mock awaazdesk:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8000/api/ready && break; sleep 1; done
+          curl -fsS localhost:8000/api/health | grep '"speech_provider":"mock"'
