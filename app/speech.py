@@ -10,6 +10,7 @@ Behaviour verified against the live API (Nov 2026) beyond what the docs state:
 import asyncio
 import base64
 import json
+import logging
 import os
 import re
 
@@ -18,6 +19,8 @@ from fastapi import HTTPException
 
 from . import providers
 from .schemas import LANGUAGE_NAMES
+
+log = logging.getLogger("awaazdesk.speech")
 
 STT_REST_URL = "https://api.vachana.ai/stt/v3"
 STT_WS_URL = "wss://api.vachana.ai/stt/v3/stream"
@@ -49,6 +52,29 @@ tts_lock = asyncio.Semaphore(int(os.getenv("GNANI_TTS_CONCURRENCY", "2")))
 
 class SpeechError(Exception):
     """A speech-provider failure that is safe to show to the user."""
+
+
+def provider():
+    """SPEECH_PROVIDER=gnani (default) or mock (offline demo/testing, see mock_speech.py)."""
+    return "mock" if os.getenv("SPEECH_PROVIDER", "gnani").strip().lower() == "mock" else "gnani"
+
+
+def speech_configured():
+    return provider() == "mock" or bool(os.getenv("GNANI_API_KEY"))
+
+
+def realtime_stt(hints):
+    if provider() == "mock":
+        from .mock_speech import MockRealtimeSTT
+        return MockRealtimeSTT(hints)
+    return RealtimeSTT(hints)
+
+
+def realtime_tts():
+    if provider() == "mock":
+        from .mock_speech import MockRealtimeTTS
+        return MockRealtimeTTS()
+    return RealtimeTTS()
 
 
 def api_key():
@@ -111,6 +137,9 @@ def _header_safe(text):
 # ---------------------------------------------------------------- REST
 
 async def transcribe(wav, hints=None):
+    if provider() == "mock":
+        from . import mock_speech
+        return await mock_speech.transcribe(wav, hints)
     key = api_key()
     data = {"model": STT_MODEL, "language_code": "indic-auto", "format": "transcribe"}
     if hints:
@@ -146,6 +175,9 @@ def tts_request(text, language, settings, container="wav"):
 
 
 async def synthesize(text, language="auto", settings=None):
+    if provider() == "mock":
+        from . import mock_speech
+        return await mock_speech.synthesize(text, language, settings)
     key = api_key()
     async with tts_lock:
         response = await providers.request(TTS_REST_URL, service="Gnani speech synthesis",
@@ -239,12 +271,18 @@ class RealtimeTTS:
         self.ws = None
         self._opening = None
 
-    async def _open(self):
-        try:
-            self.ws = await self._connect(TTS_WS_URL, additional_headers={"X-API-Key-ID": api_key()}, open_timeout=10, max_size=2**22)
-        except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as exc:
-            self.ws = None
-            raise SpeechError(f"Could not connect to Gnani speech synthesis ({type(exc).__name__}).") from exc
+    async def _open(self, attempts=2):
+        """Connect, retrying once: a dropped handshake is common and the retry costs less than a silent reply."""
+        for attempt in range(1, attempts + 1):
+            try:
+                self.ws = await self._connect(TTS_WS_URL, additional_headers={"X-API-Key-ID": api_key()}, open_timeout=10, max_size=2**22)
+                return
+            except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as exc:
+                self.ws = None
+                log.warning("tts_connect_failed", extra={"attempt": attempt, "error": type(exc).__name__})
+                if attempt == attempts:
+                    raise SpeechError(f"Could not connect to Gnani speech synthesis ({type(exc).__name__}).") from exc
+                await asyncio.sleep(0.3)
 
     def warm(self):
         """Start connecting in the background so the first reply doesn't pay for the handshake."""

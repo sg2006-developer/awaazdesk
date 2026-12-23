@@ -596,10 +596,17 @@ action(async () => {
   [health, voices] = await Promise.all([api('/health'), api('/voices')]);
   fillVoiceOptions();
   await Promise.all([refreshBusiness(), refreshCalls()]);
+  const notes = [];
+  if (health.speech_provider === 'mock') {
+    notes.push('Mock speech mode (SPEECH_PROVIDER=mock): no Gnani key is used. When you speak, voice-activity detection is real, but the agent "hears" the next line of a scripted multilingual demo call, and replies play as a placeholder tone.');
+  }
   if (health.reasoning !== 'hosted-llm') {
+    notes.push('Reasoning setup needed: add your hosted model settings to awaazdesk/.env and restart. You can edit and publish manually now. Test calls use a limited local knowledge lookup until then; they do not understand arbitrary business rules.');
+  }
+  if (notes.length) {
     const banner = $('#provider-banner');
     banner.hidden = false;
-    banner.textContent = 'Reasoning setup needed: add your hosted model settings to awaazdesk/.env and restart. You can edit and publish manually now. Test calls use a limited local knowledge lookup until then; they do not understand arbitrary business rules.';
+    banner.textContent = notes.join(' ');
   }
   if (!health.speech_configured) {
     $('#voice-mode').checked = false;
