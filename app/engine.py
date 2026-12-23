@@ -1,11 +1,16 @@
 """Version-scoped retrieval and validated conversation decisions."""
+import logging
 import re
 import time
+
 from fastapi import HTTPException
 from pydantic import ValidationError
+
 from .config import llm_ready, llm_settings
 from .providers import reason
 from .schemas import LANGUAGE_NAMES, BusinessConfig, Decision
+
+log = logging.getLogger("awaazdesk.engine")
 
 SCRIPT_LANGUAGES = [  # Unicode block -> language, for limited local mode and fallbacks.
     (r"[\u0C00-\u0C7F]", "te-IN"), (r"[\u0B80-\u0BFF]", "ta-IN"), (r"[\u0C80-\u0CFF]", "kn-IN"),
@@ -175,6 +180,7 @@ async def respond(config, messages, previous, caller_language=None):
         decision = await decide(system, payload)
         problems = reply_problems(decision, caller_language)
         if problems:
+            log.info("guardrail_correction", extra={"problems": len(problems)})
             # One corrective retry; keep it only if it's better, and never drop the turn.
             retry = await decide(system + " CORRECTION: " + " Also, ".join(problems) + ".", payload)
             if len(reply_problems(retry, caller_language)) < len(problems):
@@ -233,4 +239,9 @@ async def take_turn(store, call_id, text, revision, caller_language=None, stt_me
              "spoken": decision.spoken_reply or decision.reply,
              "meta": {"llm_ms": round((time.perf_counter() - started) * 1000)}}
     messages.append(reply)
-    return store.update_call(call_id, revision, messages, ticket)
+    saved = store.update_call(call_id, revision, messages, ticket)
+    # The shape of the turn, never its words (see logs.py).
+    log.info("turn_completed", extra={"call_id": call_id, "engine": ticket["engine"], "category": ticket["category"],
+                                      "status": ticket["status"], "language": decision.language,
+                                      "llm_ms": reply["meta"]["llm_ms"], "turn": len(messages) // 2})
+    return saved

@@ -2,8 +2,11 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+
 from sqlalchemy import create_engine, text
+
 from .config import ROOT
+
 
 class ConflictError(Exception):
     """Optimistic-concurrency conflict: the record changed since the client read it."""

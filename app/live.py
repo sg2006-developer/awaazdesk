@@ -10,16 +10,26 @@ thinking, call, audio_start, audio_end, barge_in, metrics, error, ended.
 import asyncio
 import json
 import logging
+import os
 import time
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
+from . import logs
 from .engine import take_turn
-from .speech import SAMPLE_RATE, RealtimeSTT, RealtimeTTS, SpeechError, recognition_hints
+from .speech import SAMPLE_RATE, SpeechError, realtime_stt, realtime_tts, recognition_hints
 
 log = logging.getLogger("awaazdesk.live")
 FRAGMENT_HOLD_SECONDS = 1.2
 START_BUFFER_BYTES = SAMPLE_RATE * 2 // 4   # 250 ms of 16 kHz PCM16.   # How long a short utterance waits for the caller to continue.
+
+
+def turn_timeout():
+    """Upper bound on one reasoning step (LLM + corrective retry) before the caller hears an apology."""
+    try:
+        return float(os.getenv("TURN_TIMEOUT_SECONDS", "45"))
+    except ValueError:
+        return 45.0
 
 
 def is_fragment(text, meta):
@@ -28,10 +38,10 @@ def is_fragment(text, meta):
 
 
 class LiveCall:
-    def __init__(self, ws: WebSocket, store, call_id, stt_factory=RealtimeSTT, tts_factory=RealtimeTTS, guard=None, max_seconds=None):
+    def __init__(self, ws: WebSocket, store, call_id, stt_factory=None, tts_factory=None, guard=None, max_seconds=None):
         self.ws, self.store, self.call_id = ws, store, call_id
         self.guard, self.max_seconds = guard, max_seconds
-        self.stt_factory, self.tts_factory = stt_factory, tts_factory
+        self.stt_factory, self.tts_factory = stt_factory or realtime_stt, tts_factory or realtime_tts
         self.stt = None
         self.tts = None
         self.turns: asyncio.Queue = asyncio.Queue()
@@ -65,8 +75,11 @@ class LiveCall:
 
     # ------------------------------------------------------------ lifecycle
     async def run(self):
+        logs.call_id.set(self.call_id)
         call, config = self.config()
         tasks = []
+        opened = time.perf_counter()
+        log.info("live_call_started", extra={"version": call["version"]})
         try:
             self.tts = self.tts_factory()
             self.tts.warm()
@@ -76,6 +89,7 @@ class LiveCall:
                 await self.stt.open()
                 self.voice_ready = True
             except (SpeechError, HTTPException) as exc:
+                log.warning("stt_unavailable", extra={"error": str(getattr(exc, "detail", exc))})
                 await self.send(type="error", message=f"{getattr(exc, 'detail', exc)} You can still type messages.")
             await self.send(type="ready", voice=self.voice_ready, sample_rate=SAMPLE_RATE, call=call)
             tasks = [asyncio.create_task(self.listen()), asyncio.create_task(self.take_turns())]
@@ -90,6 +104,7 @@ class LiveCall:
                 await self.send(type="error", message=f"Demo calls are limited to {self._duration()}. The transcript and ticket are saved.")
                 await self.send(type="ended", call=call)
         finally:
+            log.info("live_call_closed", extra={"duration_s": round(time.perf_counter() - opened, 1), "voice": self.voice_ready})
             for task in tasks + [self.speaking]:
                 if task and not task.done():
                     task.cancel()
@@ -178,9 +193,15 @@ class LiveCall:
             await self.send(type="thinking")
             try:
                 call = self.store.call(self.call_id)
-                call = await take_turn(self.store, self.call_id, text, call["revision"], language, meta, guard=self.guard)
+                async with asyncio.timeout(turn_timeout()):
+                    call = await take_turn(self.store, self.call_id, text, call["revision"], language, meta, guard=self.guard)
             except HTTPException as exc:
+                log.warning("turn_failed", extra={"status": exc.status_code, "detail": str(exc.detail)})
                 await self.send(type="error", message=str(exc.detail))
+                continue
+            except TimeoutError:
+                log.error("turn_timeout", extra={"timeout_s": turn_timeout()})
+                await self.send(type="error", message="The assistant took too long to answer. Please say that again.")
                 continue
             await self.send(type="call", call=call)
             reply = call["messages"][-1]
@@ -254,6 +275,7 @@ class LiveCall:
                 await self.send(type="metrics", **self.metrics(started, first_audio, llm_ms))
                 await self.play(bytes(pending))
         except (SpeechError, HTTPException) as exc:
+            log.warning("tts_failed", extra={"error": str(getattr(exc, "detail", exc))})
             await self.send(type="error", message=f"{getattr(exc, 'detail', exc)} The text reply is shown above.")
         finally:
             if not asyncio.current_task().cancelling():
@@ -265,4 +287,5 @@ class LiveCall:
             # Caller stopped speaking -> first byte of the agent's voice.
             result["response_ms"] = round((first_audio - self.speech_ended_at) * 1000)
         self.speech_ended_at = None
+        log.info("voice_turn_metrics", extra=result)
         return result

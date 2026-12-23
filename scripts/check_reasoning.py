@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
+
 from app.config import ROOT, llm_ready, llm_settings
 from app.engine import draft_from_notes, reply_matches_language
 from app.main import create_app

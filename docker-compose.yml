@@ -1,0 +1,24 @@
+# Local demo: `docker compose up --build`, then open http://localhost:8000
+# Works with no keys at all (mock speech + limited local reasoning). Put real keys in .env to use Gnani and an LLM.
+services:
+  awaazdesk:
+    build: .
+    image: awaazdesk:local
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SPEECH_PROVIDER: ${SPEECH_PROVIDER:-mock}
+      AUTO_PUBLISH_SAMPLE: "true"
+      DATABASE_URL: sqlite:////app/data/awaazdesk.db
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+    volumes:
+      - awaazdesk-data:/app/data
+    cpus: 2
+    mem_limit: 512m
+    restart: unless-stopped
+
+volumes:
+  awaazdesk-data:

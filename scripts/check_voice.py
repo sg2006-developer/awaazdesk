@@ -15,7 +15,6 @@ import base64
 import json
 import statistics
 import sys
-import time
 from pathlib import Path
 
 import httpx

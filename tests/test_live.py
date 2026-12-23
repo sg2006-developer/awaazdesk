@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app import engine, speech
+from app import engine
 from app.live import LiveCall
 from app.main import create_app
 from app.store import Store
