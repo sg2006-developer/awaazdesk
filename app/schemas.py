@@ -1,4 +1,5 @@
 from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 # Languages that both Gnani Prisma v3.0 (STT) and Timbre (TTS) support.
