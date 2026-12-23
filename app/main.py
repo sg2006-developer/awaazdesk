@@ -1,6 +1,7 @@
 import asyncio
 import io
-import os
+import logging
+import time
 import uuid
 import wave
 from contextlib import asynccontextmanager
@@ -8,14 +9,16 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
+from . import logs, tickets
 from .config import ROOT, llm_ready, llm_settings
 from .engine import draft_from_notes, take_turn
 from .guard import COOKIE, SESSION_DAYS, Guard
 from .live import LiveCall
 from .providers import close_client
 from .schemas import LANGUAGE_NAMES, AccessRequest, DraftRequest, PublishRequest, SpeechRequest, TextRequest, TurnRequest
-from .speech import V3_VOICES, V25_VOICE_FOR_LANGUAGE, recognition_hints, synthesize, transcribe
+from .speech import V3_VOICES, V25_VOICE_FOR_LANGUAGE, provider, recognition_hints, speech_configured, synthesize, transcribe
 from .store import ConflictError, Store
 
 MAX_RECORDING_SECONDS = 30  # Gnani Prisma REST accepts up to 30 s per request.
@@ -31,20 +34,44 @@ def visitor(connection):
     return connection.client.host if connection.client else "unknown"
 
 
-OPEN_PATHS = {"/api/health", "/api/access"}
+OPEN_PATHS = {"/api/health", "/api/ready", "/api/access"}
+log = logging.getLogger("awaazdesk.http")
 
 
 def create_app(store=None, live_call=LiveCall, guard=None):
+    logs.setup_logging()
     store = store or Store()
     guard = guard or Guard()
 
     @asynccontextmanager
     async def lifespan(app):
         store.initialize()
+        log.info("startup", extra={"speech_provider": provider(), "speech_configured": speech_configured(),
+                                   "reasoning": "hosted-llm" if llm_ready() else "limited-local"})
         yield
         await close_client()
 
     app = FastAPI(title="AwaazDesk", version="0.2.0", lifespan=lifespan)
+
+    async def request_context(request: Request, call_next):
+        """Tag every log line with a request ID (echoed as X-Request-ID) and log one line per API call."""
+        rid = (request.headers.get("x-request-id") or uuid.uuid4().hex[:16])[:64]
+        token = logs.request_id.set(rid)
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            log.exception("unhandled_error", extra={"method": request.method, "path": request.url.path})
+            response = JSONResponse({"detail": "Something went wrong on the server. Please retry."}, status_code=500)
+        finally:
+            logs.request_id.reset(token)
+        response.headers["X-Request-ID"] = rid
+        if request.url.path.startswith("/api/") and request.url.path not in ("/api/health", "/api/ready"):
+            level = logging.WARNING if response.status_code >= 500 else logging.INFO
+            log.log(level, "request", extra={"request_id": rid, "method": request.method, "path": request.url.path,
+                                             "status": response.status_code,
+                                             "duration_ms": round((time.perf_counter() - started) * 1000, 1)})
+        return response
 
     @app.middleware("http")
     async def headers_and_origin(request: Request, call_next):
@@ -57,6 +84,9 @@ def create_app(store=None, live_call=LiveCall, guard=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
+    # Registered last so it is the outermost layer: rejected (401/403) requests are logged too.
+    app.middleware("http")(request_context)
+
     @app.exception_handler(ConflictError)
     async def conflict(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=409)
@@ -64,11 +94,22 @@ def create_app(store=None, live_call=LiveCall, guard=None):
     @app.get("/api/health")
     def health():
         settings = llm_settings()
-        return {"status": "ok", "speech_configured": bool(os.getenv("GNANI_API_KEY")),
+        return {"status": "ok", "speech_configured": speech_configured(), "speech_provider": provider(),
                 "reasoning": "hosted-llm" if llm_ready() else "limited-local",
                 "model": settings["model"] if llm_ready() else None,
                 "provider": settings["provider"] if llm_ready() else None,
                 "max_recording_seconds": MAX_RECORDING_SECONDS}
+
+    @app.get("/api/ready")
+    def ready():
+        """Readiness: the database answers. /api/health stays a cheap liveness check."""
+        try:
+            with store.engine.connect() as db:
+                db.execute(text("SELECT 1"))
+        except Exception:
+            log.exception("readiness_failed")
+            return JSONResponse({"status": "unavailable", "database": False}, status_code=503)
+        return {"status": "ready", "database": True}
 
     @app.get("/api/access")
     def access_status(request: Request):
@@ -124,6 +165,14 @@ def create_app(store=None, live_call=LiveCall, guard=None):
     @app.get("/api/calls")
     def calls():
         return store.calls()
+
+    @app.get("/api/tickets")
+    def list_tickets(status: str | None = None, category: str | None = None, language: str | None = None, q: str | None = None):
+        return tickets.filter_tickets([tickets.to_ticket(c) for c in store.calls()], status, category, language, q)
+
+    @app.get("/api/tickets/summary")
+    def ticket_summary():
+        return tickets.summarize([tickets.to_ticket(c) for c in store.calls()])
 
     @app.get("/api/calls/{call_id}")
     def get_call(call_id: str):
@@ -181,7 +230,7 @@ def create_app(store=None, live_call=LiveCall, guard=None):
                 if not 0.1 <= duration <= MAX_RECORDING_SECONDS or wav.getnchannels() != 1 or wav.getsampwidth() != 2:
                     raise ValueError()
         except (wave.Error, EOFError, ValueError, ZeroDivisionError):
-            raise HTTPException(422, f"Invalid WAV recording. Expected mono 16-bit audio between 0.1 and {MAX_RECORDING_SECONDS} seconds.")
+            raise HTTPException(422, f"Invalid WAV recording. Expected mono 16-bit audio between 0.1 and {MAX_RECORDING_SECONDS} seconds.") from None
         hints = None
         call = store.call(call_id) if call_id else None
         if call:
