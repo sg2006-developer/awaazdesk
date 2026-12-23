@@ -34,7 +34,7 @@ Customers then **just talk** in any of ten Indian languages, or mix them:
 
 Across 8 benchmark turns: languages detected 8/8, tickets correct 8/8, **median 2.06 s** from the end of the caller's
 speech to the agent's audible voice (Prisma finalises in ~150 ms; the LLM is ~80% of the wait).
-70 automated tests cover the call loop, Gnani protocol handling, guardrails and the hosted-demo protections.
+100 automated offline tests cover the call loop, Gnani protocol handling, guardrails and the hosted-demo protections.
 
 ## What's novel
 
